@@ -182,7 +182,7 @@
         <dependency>
           <groupId>org.xerial</groupId>
           <artifactId>sqlite-jdbc</artifactId>
-          <version>3.49.0.0</version>
+          <version>3.54.1.0</version>
         </dependency>
         <dependency>
           <groupId>joda-time</groupId>
