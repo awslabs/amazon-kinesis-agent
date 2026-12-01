@@ -68,32 +68,106 @@ fail() {
   exit 1
 }
 
+# Returns which hash tool can compute the given algorithm, or nothing if
+# none is available: "<algo>sum" if present, else "shasum" if it supports
+# that algorithm, else empty.
+tool_for_algo() {
+  algo=$1
+  n=${algo#sha}
+  if which "sha${n}sum" > /dev/null 2>&1; then
+    echo "sha${n}sum"
+  elif which shasum > /dev/null 2>&1 && shasum -a "$n" /dev/null > /dev/null 2>&1; then
+    echo "shasum -a $n"
+  fi
+}
+
+# Computes a file's digest using the given algorithm. Fails the build if no
+# tool on this host can compute it, rather than returning an empty digest.
+digest_of() {
+  file=$1
+  algo=$2
+  tool=$(tool_for_algo "$algo")
+  [[ -n "$tool" ]] || fail "No tool available to compute $algo; cannot verify $file"
+  ${tool} "$file" | awk '{print $1}'
+}
+
+# Fetches the strongest published checksum for a Maven Central URL that
+# this host also has a tool to verify, trying .sha512, then .sha256, then
+# .sha1. Echoes "<algo> <digest>" on success, or returns non-zero if none
+# of the published checksums can be verified with an available tool.
+fetch_checksum() {
+  url=$1
+  tmp=$(mktemp)
+  for algo in sha512 sha256 sha1; do
+    [[ -n "$(tool_for_algo "$algo")" ]] || continue
+    if wget -q ${url}.${algo} -O ${tmp}; then
+      echo "${algo} $(awk '{print $1}' ${tmp})"
+      rm -f ${tmp}
+      return 0
+    fi
+  done
+  rm -f ${tmp}
+  return 1
+}
+
 download_jar() {
   group_id=$1
   artifact_id=$2
   version=$3
-  prefix="http://search.maven.org/remotecontent?filepath="
+  prefix="https://repo1.maven.org/maven2/"
   path=${group_id//.//}
   jar_name=$artifact_id-$version.jar
-  tmp_dest=$(mktemp -u)
   jar_dest=$dependencies_dir/$jar_name
   url=${prefix}${path}/${artifact_id}/${version}/${jar_name}
-  
-  # file exists? then don't download it!
-  [[ -f ${jar_dest} ]] && return
 
-  # download the file to a temp location, then if move it here if successful
+  # fetch the published checksum exactly once; fail the build if none exists,
+  # so a stale cache and a fresh download are always verified against the
+  # same value with a single checksum request
+  checksum=$(fetch_checksum ${url}) || \
+    fail "No published checksum (.sha512/.sha256/.sha1) found for $jar_name at $url"
+  algo=$(echo ${checksum} | awk '{print $1}')
+  expected_digest=$(echo ${checksum} | awk '{print $2}')
+
+  # file already present? verify it against the fetched checksum before
+  # trusting it; re-download on mismatch
+  if [[ -f ${jar_dest} ]]; then
+    if [[ "$(digest_of ${jar_dest} ${algo})" == "${expected_digest}" ]]; then
+      echo "Checksum (${algo}) verified for cached $jar_name, skipping download."
+      return
+    fi
+    echo "Checksum mismatch for cached ${jar_name}; re-downloading."
+    rm -f ${jar_dest}
+  fi
+
+  # download to a securely-created temp file; fail the build on any download error
+  tmp_dest=$(mktemp)
   echo "Downloading $jar_name ($url)..."
-  wget -q -P ${dependencies_dir} $url -O ${tmp_dest} && \
-    mv ${tmp_dest} ${jar_dest}
+  wget -q $url -O ${tmp_dest} || \
+    fail "Failed to download $jar_name from $url"
 
-  # Purge our temp file regardless of the status here
-  rm -f ${tmp_dest}
+  # verify the downloaded file's checksum before trusting it with the build
+  actual_digest=$(digest_of ${tmp_dest} ${algo})
+  if [[ "${actual_digest}" != "${expected_digest}" ]]; then
+    rm -f ${tmp_dest}
+    fail "Checksum mismatch for $jar_name: expected ${algo} ${expected_digest}, got ${actual_digest}. Refusing to use this dependency."
+  fi
+
+  echo "Checksum (${algo}) verified for $jar_name."
+  mkdir -p ${dependencies_dir}
+  mv ${tmp_dest} ${jar_dest}
 }
 
 download_dependencies() {
   which ant > /dev/null || $install_package ant
   which wget > /dev/null || $install_package wget
+
+  # abort early if no hashing tool can compute any of the algorithms we
+  # might need: fail() inside digest_of/fetch_checksum only exits a subshell
+  # when called via command substitution, so a missing tool must be caught
+  # here, outside of any $(...), to actually stop the build.
+  if [[ -z "$(tool_for_algo sha512)" && -z "$(tool_for_algo sha256)" && -z "$(tool_for_algo sha1)" ]]; then
+    fail "No usable SHA tool (sha512sum/sha256sum/sha1sum or shasum) found; cannot verify downloaded dependencies"
+  fi
   
   install -d ${dependencies_dir}
   
@@ -105,7 +179,7 @@ download_dependencies() {
                   com.amazonaws:aws-java-sdk-cloudwatch:${aws_java_sdk_version} \
                   com.amazonaws:aws-java-sdk-sts:${aws_java_sdk_version} \
                   com.amazonaws:aws-java-sdk-ec2:${aws_java_sdk_version} \
-                  com.fasterxml.jackson.core:jackson-annotations:2.18.6\
+                  com.fasterxml.jackson.core:jackson-annotations:2.18.6 \
                   com.fasterxml.jackson.core:jackson-core:2.18.6 \
                   com.fasterxml.jackson.core:jackson-databind:2.18.6 \
                   com.fasterxml.jackson.dataformat:jackson-dataformat-cbor:2.18.6 \
@@ -128,7 +202,7 @@ download_dependencies() {
                   org.apache.logging.log4j:log4j-slf4j-impl:2.25.5 \
                   org.slf4j:slf4j-api:1.7.12 \
                   com.beust:jcommander:1.48 \
-                  org.xerial:sqlite-jdbc:3.49.0.0 \
+                  org.xerial:sqlite-jdbc:3.54.1.0 \
                   joda-time:joda-time:2.8.2 \
                   org.projectlombok:lombok:1.18.22"
   
